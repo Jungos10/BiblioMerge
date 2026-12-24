@@ -9,6 +9,242 @@ import time  # <- necesario para el spinner
 import tempfile
 import gc
 
+from wos_author_ids import enriquecer_autores_wos
+
+# -------------------- FUNCIONES DE TRATAMIENTO DE AUTORES --------------------
+
+def _bm_texto(valor):
+    return "" if pd.isna(valor) else str(valor)
+
+
+def _bm_posiciones(valor):
+    texto = _bm_texto(valor)
+    return [x.strip() for x in texto.split(";")] if texto.strip() else []
+
+
+def leer_wos_bm(archivos):
+    """Parser empleado en las pruebas WoS; conserva las entradas RI y OI."""
+    todos_registros = []
+    campos_multiples = {"AU", "AF", "CR"}
+    for file in archivos:
+        registro_actual = {}
+        ultimo_campo = None
+        lines = file.getvalue().decode("utf-8-sig", errors="replace").splitlines()
+        for linea in lines:
+            if linea.startswith(("FN ", "VR ")):
+                continue
+            if linea.strip() in ("ER", "EF"):
+                if registro_actual:
+                    todos_registros.append(registro_actual)
+                    registro_actual = {}
+                    ultimo_campo = None
+                continue
+            if not linea.strip():
+                continue
+            campo, valor = linea[:2].strip(), linea[3:].strip()
+            if not campo:
+                if ultimo_campo is not None:
+                    separador = "; " if ultimo_campo in campos_multiples else " "
+                    registro_actual[ultimo_campo] += separador + valor
+            else:
+                separador = "; " if campo in campos_multiples else " "
+                if campo in registro_actual:
+                    registro_actual[campo] += separador + valor
+                else:
+                    registro_actual[campo] = valor
+                ultimo_campo = campo
+        if registro_actual:
+            todos_registros.append(registro_actual)
+    return pd.DataFrame(todos_registros)
+
+
+def enriquecer_wos_bm(dfwos):
+    """No bloquea la fusión si algún registro no permite alinear AU y AF.
+
+    Solo se enriquece el subconjunto estructuralmente válido. Cada documento
+    excluido conserva AU/AF y recibe posiciones de ID vacías, nunca inferidas.
+    """
+    dfwos = dfwos.copy()
+    for col in ("AU", "AF"):
+        if col not in dfwos:
+            dfwos[col] = ""
+    if not dfwos.index.is_unique:
+        raise ValueError("WoS records must have unique row indexes.")
+    au = dfwos["AU"].map(_bm_posiciones)
+    af = dfwos["AF"].map(_bm_posiciones)
+    validos = pd.Series(
+        [len(a) == len(b) and all(a) and all(b) for a, b in zip(au, af)],
+        index=dfwos.index, dtype=bool
+    )
+    salida = dfwos.copy()
+    salida["Author(s) ID"] = ["; ".join([""] * len(a)) for a in au]
+    if validos.any():
+        ids = enriquecer_autores_wos(dfwos.loc[validos, :])
+        salida.loc[validos, "Author(s) ID"] = ids["Author(s) ID"]
+    return salida, int((~validos).sum())
+
+
+def _bm_apariciones(df):
+    """Devuelve apariciones por posición, conservando huecos de los IDs.
+
+    Si AU, AF o ID no se pueden alinear, no se asigna automáticamente
+    ningún ID de ese registro. No se altera el campo de origen.
+    """
+    for idx, fila in df.iterrows():
+        au = _bm_posiciones(fila.get("Authors", ""))
+        af = _bm_posiciones(fila.get("Author full names", ""))
+        texto_ids = _bm_texto(fila.get("Author(s) ID", ""))
+        ids = [x.strip() for x in texto_ids.split(";")]
+        if not texto_ids.strip():
+            ids = [""] * len(au)
+        alineado = len(au) == len(af) == len(ids) and all(au) and all(af)
+        if not alineado:
+            ids = [""] * len(au)
+        if len(af) != len(au):
+            af = [""] * len(au)
+        # Una misma clave en dos posiciones de un documento no es inequívoca.
+        conteo = defaultdict(int)
+        for id_ in ids:
+            if id_:
+                conteo[id_] += 1
+        for pos, (nombre, largo, id_) in enumerate(zip(au, af, ids)):
+            if nombre:
+                yield idx, pos, nombre, largo, (
+                    id_ if id_ and conteo[id_] == 1 else ""
+                ), _bm_texto(fila.get("Source", "")).casefold()
+
+
+def crear_df_conversion(df):
+    """Unifica variantes con el mismo ID; no establece equivalencias Scopus-WoS."""
+    codigos_autores = {}
+    sin_id = []
+    for idx, pos, autor, largo, codigo, fuente in _bm_apariciones(df):
+        if not codigo:
+            sin_id.append({"Authors": autor, "Author full names": largo,
+                           "Indexes": idx, "Positions": pos})
+            continue
+        dato = codigos_autores.setdefault(codigo, {
+            "autor": autor, "nombre_largo": largo, "fuente": fuente,
+            "registros": [], "posiciones": [], "articles": 0
+        })
+        dato["registros"].append(idx)
+        dato["posiciones"].append(pos)
+        dato["articles"] += 1
+
+    # Conservar la prioridad de las grafías Scopus y, dentro de cada
+    # origen, la precedencia por número de apariciones.
+    ocupados = set()
+    bases = {dato["autor"] for dato in codigos_autores.values()}
+    orden = sorted(codigos_autores, key=lambda codigo: (
+        codigos_autores[codigo]["fuente"] != "scopus",
+        -codigos_autores[codigo]["articles"]
+    ))
+    for codigo in orden:
+        dato = codigos_autores[codigo]
+        base = dato["autor"]
+        nuevo = base
+        n = 0
+        while nuevo in ocupados or (n > 0 and nuevo in bases):
+            n += 1
+            nuevo = f"{base}_{n}"
+        ocupados.add(nuevo)
+        dato["autor"] = nuevo
+
+    columnas = ["Authors", "Author full names", "Author(s) ID",
+                "Indexes", "Positions", "Articles"]
+    data = [{
+        "Authors": d["autor"], "Author full names": d["nombre_largo"],
+        "Author(s) ID": codigo,
+        "Indexes": ";".join(map(str, d["registros"])),
+        "Positions": ";".join(map(str, d["posiciones"])),
+        "Articles": d["articles"],
+    } for codigo, d in codigos_autores.items()]
+    df_conversion = pd.DataFrame(data, columns=columnas)
+
+    # Las apariciones sin ID se mantienen en las tablas para su revisión,
+    # también cuando otros coautores del mismo documento sí tienen ID.
+    if sin_id:
+        df_sin_id = (
+            pd.DataFrame(sin_id)
+            .groupby(["Authors", "Author full names"], dropna=False)
+            .agg(Indexes=("Indexes", lambda x: "; ".join(map(str, x))),
+                 Positions=("Positions", lambda x: "; ".join(map(str, x))),
+                 Articles=("Indexes", "count"))
+            .reset_index()
+        )
+        df_sin_id["Author(s) ID"] = ""
+        df_sin_id = df_sin_id[columnas]
+    else:
+        df_sin_id = pd.DataFrame(columns=columnas)
+        df_sin_id["Articles"] = df_sin_id["Articles"].astype(int)
+    df_conversion["Articles"] = df_conversion["Articles"].astype(int)
+    return df_conversion, df_sin_id
+
+
+def realizar_reemplazos(df, df_conversion):
+    """Aplica las grafías por índice y posición, no por el primer nombre encontrado."""
+    total_reemplazos = 0
+    for _, row in df_conversion.iterrows():
+        registros = [int(reg) for reg in row["Indexes"].split(";")]
+        posiciones = [int(pos) for pos in row["Positions"].split(";")]
+        for registro, posicion in zip(registros, posiciones):
+            autores = _bm_posiciones(df.at[registro, "Authors"])
+            if posicion >= len(autores):
+                raise ValueError("Author position no longer matches the original record.")
+            nuevo = row["Authors"]
+            if autores[posicion] != nuevo:
+                autores[posicion] = nuevo
+                df.at[registro, "Authors"] = "; ".join(autores)
+                total_reemplazos += 1
+    return df, total_reemplazos
+
+
+def aplicar_depuracion_autores(df_final, autores, tabla):
+    """Distingue filas con ID de filas sin ID, aunque los nombres sean idénticos.
+
+    Solo se aceptan coincidencias inequívocas con la tabla de la sesión.
+    Los índices/posiciones se toman de la tabla interna, no del Excel editado.
+    """
+    clave = ["Authors", "Author full names", "Author(s) ID"]
+    requeridas = set(clave + ["New Author"])
+    if not requeridas.issubset(tabla.columns):
+        raise ValueError("Download the current Authors debugging table again.")
+
+    lookup = defaultdict(list)
+    for _, fila in autores.iterrows():
+        lookup[tuple(_bm_texto(fila[c]).strip() for c in clave)].append(fila)
+    cambios = {}
+    for _, fila in tabla.iterrows():
+        nuevo = _bm_texto(fila["New Author"]).strip()
+        if not nuevo or nuevo == "0-change-0":
+            continue
+        key = tuple(_bm_texto(fila[c]).strip() for c in clave)
+        coincidencias = lookup.get(key, [])
+        if len(coincidencias) != 1:
+            raise ValueError("Author row not found or ambiguous. Use the current debugging table.")
+        match = coincidencias[0]
+        if ";" in nuevo:
+            raise ValueError("New Author must contain only one author name, without semicolons.")
+        indices = [int(i) for i in str(match["Indexes"]).split(";")]
+        pos = [int(p) for p in str(match["Positions"]).split(";")]
+        if len(indices) != len(pos):
+            raise ValueError("Invalid author positions in the internal table.")
+        for idx, p in zip(indices, pos):
+            autores_actuales = _bm_posiciones(df_final.at[idx, "Authors"])
+            if p >= len(autores_actuales):
+                raise ValueError("Author position outside the current document.")
+            if (idx, p) in cambios and cambios[idx, p] != nuevo:
+                raise ValueError("Conflicting manual changes for the same author position.")
+            cambios[idx, p] = nuevo
+
+    # Validar todo el Excel antes de cambiar ninguna aparición.
+    for (idx, p), nuevo in cambios.items():
+        actuales = _bm_posiciones(df_final.at[idx, "Authors"])
+        actuales[p] = nuevo
+        df_final.at[idx, "Authors"] = "; ".join(actuales)
+    return df_final, len(cambios)
+
+
 st.set_page_config(page_title="BiblioMerge", layout="wide")
 
 # CABECERA STICKY VISUAL (HTML + CSS)
@@ -83,7 +319,7 @@ header, .block-container {
                                 <div class="article-link">
                                   <a href="https://doi.org/10.1016/j.joi.2026.101770" target="_blank">🧾 App description Article</a>
                                 </div>
-                              </div>    
+                              </div>
     <div class="titulo-cabecera">📚 BiblioMerge</div>
     <div class="subtitulo-cabecera">
         Merges Scopus and WoS bibliographic data into formats compatible with Biblioshiny, Bibexcel, VOSviewer, SciMAT, and ScientoPy
@@ -191,48 +427,21 @@ if st.session_state.get("fusion_en_proceso", False):
         # --- SCOPUS ---
         dfsco_list = []
         for file in scopus_files:
-            df = pd.read_csv(file)
+            df = pd.read_csv(file, dtype={"Author(s) ID": str})
             dfsco_list.append(df)
         dfsco = pd.concat(dfsco_list, ignore_index=True)
         dfsco['Author full names'] = dfsco['Author full names'].str.replace(r'\s*\(\d+\)', '', regex=True)
         dfsco['Source'] = 'scopus'
     
                    
-        # --- WoS ---
-        campos_multiples = ['AU', 'AF', 'CR']
-        todos_registros = []
-        for file in wos_files:
-            registros = []
-            registro_actual = {}
-            ultimo_campo = None
-            lines = file.getvalue().decode('utf-8', errors='replace').splitlines()
-            for linea in lines:
-                if not linea.strip() or linea.startswith('EF'):
-                    if registro_actual:
-                        registros.append(registro_actual)
-                        registro_actual = {}
-                        ultimo_campo = None
-                    continue
-                campo = linea[:2].strip()
-                valor = linea[3:].strip()
-                if not campo:
-                    if ultimo_campo in campos_multiples:
-                        registro_actual[ultimo_campo] += "; " + valor
-                    else:
-                        registro_actual[ultimo_campo] += " " + valor
-                else:
-                    if campo in campos_multiples:
-                        if campo in registro_actual:
-                            registro_actual[campo] += "; " + valor
-                        else:
-                            registro_actual[campo] = valor
-                    else:
-                        registro_actual[campo] = valor
-                    ultimo_campo = campo
-            todos_registros.extend(registros)
-    
-        dfwos = pd.DataFrame(todos_registros)
-    
+        # --- WoS: lectura y enriquecimiento previo a la fusión ---
+        dfwos = leer_wos_bm(wos_files)
+        if dfwos.empty:
+            st.error("No valid WoS records were found in the uploaded files.")
+            st.stop()
+        dfwos, wos_desalineados = enriquecer_wos_bm(dfwos)
+        st.session_state["wos_desalineados"] = wos_desalineados
+
         # Guardar en session_state una vez procesados todos los archivos
         st.session_state["dfsco"] = dfsco
         st.session_state["dfwos"] = dfwos
@@ -260,7 +469,8 @@ if st.session_state.get("fusion_en_proceso", False):
                    'C3': 'Affiliations', 'AB': 'Abstract', 'DE': 'Author Keywords', 'ID': 'Index Keywords',
                    'FX': 'Funding Texts', 'RP': 'Correspondence Address',
                    'PU': 'Publisher', 'SN': 'ISSN', 'LA': 'Language of Original Document',
-                   'J9': 'Abbreviated Source Title', 'DT': 'Document Type', 'UT': 'EID', 'C1': 'Authors with affiliations'}
+                   'J9': 'Abbreviated Source Title', 'DT': 'Document Type', 'UT': 'EID', 'C1': 'Authors with affiliations',
+                   'Author(s) ID': 'Author(s) ID'}
     
         dfwos = st.session_state.get("dfwos")
         dfsco = st.session_state.get("dfsco")
@@ -273,7 +483,7 @@ if st.session_state.get("fusion_en_proceso", False):
         # df_concatenated.fillna('', inplace=True) Fallo el 15/04/2026 por nueva versión Pandas y motivó las dos siguientes lineas y de la 277 a la 336
         text_cols = df_concatenated.select_dtypes(include=['object', 'string']).columns
         df_concatenated[text_cols] = df_concatenated[text_cols].fillna('')
-
+    
         # EID
         if 'EID' in df_concatenated.columns:
             df_concatenated['EID'] = (
@@ -284,7 +494,7 @@ if st.session_state.get("fusion_en_proceso", False):
             )
         
         # Transformar todo en minúsculas salvo excepciones
-        excepciones = ['Year', 'Cited by', 'Volume', 'Page count', 'Issue', 'Art.No.', 'Page start', 'Page end']
+        excepciones = ['Year', 'Cited by', 'Volume', 'Page count', 'Issue', 'Art.No.', 'Page start', 'Page end', 'Author(s) ID']
         
         for columna in df_concatenated.columns:
             if columna not in excepciones and (
@@ -323,7 +533,8 @@ if st.session_state.get("fusion_en_proceso", False):
         
         for old, new in sustituciones.items():
             for col in text_cols:
-                df_concatenated[col] = df_concatenated[col].str.replace(old, new, regex=False)
+                if col != 'Author(s) ID':
+                    df_concatenated[col] = df_concatenated[col].str.replace(old, new, regex=False)
         
         # Limpieza adicional de 'Authors'
         if 'Authors' in df_concatenated.columns:
@@ -335,7 +546,6 @@ if st.session_state.get("fusion_en_proceso", False):
                 .str.replace(r'[.,]', '', regex=True)
             )
     
-       
         # ----- FASE 1: Eliminación de duplicados con DOI -----
         df_sin_vacios = df_concatenated[df_concatenated['DOI'] != '']
         duplicados_doi = df_sin_vacios[df_sin_vacios.duplicated(subset=['DOI'], keep=False)]
@@ -373,127 +583,15 @@ if st.session_state.get("fusion_en_proceso", False):
         duplicados_final = pd.concat([duplicados_doi_final, duplicados_sin_doi_final], ignore_index=True)
     
     
-        # --------IDENTIFICAMOS AUTORES CON DIFERENTE GRAFÍA Y UNIFICAMOS EN UNA ÚNICA GRAFÍA---------------------
-        def crear_df_conversion(df):
-            codigos_autores = {}
-            grafia_asignada = {}
-    
-            df['Author(s) ID'] = df['Author(s) ID'].fillna('').astype(str)
-            df['Authors'] = df['Authors'].fillna('').astype(str)
-            df['Author full names'] = df['Author full names'].fillna('').astype(str)
-    
-            for index, row in df.iterrows():
-                autores = [autor.strip() for autor in row['Authors'].split(';') if autor.strip()]
-                nombres_largos = [nombre.strip() for nombre in row['Author full names'].split(';') if nombre.strip()]
-                codigos = [codigo.strip() for codigo in row['Author(s) ID'].split(';') if codigo.strip()]
-    
-                for autor, nombre_largo, codigo in zip(autores, nombres_largos, codigos):
-                    if codigo:
-                        if codigo not in codigos_autores:
-                            codigos_autores[codigo] = {
-                                'autor': autor, 'nombre_largo': nombre_largo,
-                                'registros': [], 'posiciones': [], 'articles': 0
-                            }
-                        codigos_autores[codigo]['registros'].append(index)
-                        codigos_autores[codigo]['posiciones'].append(autores.index(autor))
-                        codigos_autores[codigo]['articles'] += 1
-    
-            autores_ordenados = {}
-            for codigo, data in sorted(codigos_autores.items(), key=lambda x: x[1]['articles'], reverse=True):
-                nombre_autor = data['autor']
-                if nombre_autor not in autores_ordenados:
-                    autores_ordenados[nombre_autor] = []
-                autores_ordenados[nombre_autor].append((codigo, data))
-    
-            for nombre_autor, lista_codigos in autores_ordenados.items():
-                secuencia = 0
-                for i, (codigo, data_codigos) in enumerate(lista_codigos):
-                    if i == 0:
-                        nuevo_autor = nombre_autor
-                    else:
-                        secuencia += 1
-                        nuevo_autor = f"{nombre_autor}_{secuencia}"
-    
-                    grafia_asignada[codigo] = nuevo_autor
-                    codigos_autores[codigo]['autor'] = nuevo_autor
-    
-            data = []
-            for codigo, data_codigos in codigos_autores.items():
-                reg_str = ';'.join(str(reg) for reg in data_codigos['registros'])
-                pos_str = ';'.join(str(pos) for pos in data_codigos['posiciones'])
-    
-                data.append({
-                    'Author(s) ID': codigo,
-                    'Authors': data_codigos['autor'],
-                    'Author full names': data_codigos['nombre_largo'],
-                    'Indexes': reg_str,
-                    'Positions': pos_str,
-                    'Articles': data_codigos['articles']
-                })
-    
-            return pd.DataFrame(data)
-    
-        def realizar_reemplazos(df, df_conversion):
-            total_reemplazos = 0
-            for _, row in df_conversion.iterrows():
-                registros = [int(reg) for reg in row['Indexes'].split(';')]
-                posiciones = [int(pos) for pos in row['Positions'].split(';')]
-                nuevo_autor = row['Authors']
-    
-                for registro, posicion in zip(registros, posiciones):
-                    autores_viejos = df.at[registro, 'Authors'].split(';')
-                    if len(autores_viejos) > posicion:
-                        if autores_viejos[posicion] != nuevo_autor:
-                            autores_viejos[posicion] = nuevo_autor
-                            df.at[registro, 'Authors'] = '; '.join(autores_viejos)
-                            total_reemplazos += 1
-            return df, total_reemplazos
-    
-        df_conversion = crear_df_conversion(df_concatenated_sin_duplicados)
-        df_concatenated_sin_duplicados, total_reemplazos = realizar_reemplazos(df_concatenated_sin_duplicados, df_conversion)
-    
-        def split_semicolon(s):
-            return [x.strip() for x in str(s).split(';') if x.strip()]
-        
-        rows = []
-        df_autores_sin_cod = df_concatenated_sin_duplicados[
-            df_concatenated_sin_duplicados['Author(s) ID'].astype(str).str.strip() == ''
-        ].copy()
-        
-        for idx, row in df_autores_sin_cod.iterrows():
-            authors_list = split_semicolon(row.get('Authors', ''))
-            fullnames_list = split_semicolon(row.get('Author full names', ''))
-        
-            # Evitar desalineación si hay longitudes distintas
-            n = min(len(authors_list), len(fullnames_list))
-        
-            for pos in range(n):
-                rows.append({
-                    'Authors': authors_list[pos],
-                    'Author full names': fullnames_list[pos],
-                    'Indexes': idx,
-                    'Positions': pos
-                })
-        
-        df_autores_sin_cod_long = pd.DataFrame(rows)
-        
-        df_autores_sin_cod = (
-            df_autores_sin_cod_long
-            .groupby(['Authors', 'Author full names'])
-            .agg(
-                Indexes=('Indexes', lambda x: '; '.join(map(str, x))),
-                Positions=('Positions', lambda x: '; '.join(map(str, x))),
-                Articles=('Indexes', 'count')
-            )
-            .reset_index()
+        # -------- IDENTIFICACIÓN Y TABLA DE AUTORES (SCOPUS + WOS) --------
+        df_conversion, df_autores_sin_cod = crear_df_conversion(df_concatenated_sin_duplicados)
+        df_concatenated_sin_duplicados, total_reemplazos = realizar_reemplazos(
+            df_concatenated_sin_duplicados, df_conversion
         )
-        
-        autores = df_conversion[['Authors', 'Author full names', 'Author(s) ID', 'Indexes', 'Positions', 'Articles']].copy()
-        autores['Authors'] = autores['Authors'].str.strip()
-        autores = pd.concat([autores, df_autores_sin_cod], ignore_index=True)
+        autores = pd.concat([df_conversion, df_autores_sin_cod], ignore_index=True)
         autores['New Author'] = '0-change-0'
 
-  
+    
     
         from collections import defaultdict
     
@@ -709,6 +807,11 @@ if (
         st.write(f"**WoS Records:** {st.session_state.get('num_dfwos', 0)}")
         st.write(f"**Removed Duplicates:** {st.session_state.get('num_duplicados_final', 0)}")
         st.write(f"**Final Records:** {st.session_state.get('num_df_final', 0)}")
+        if st.session_state.get("wos_desalineados", 0):
+            st.warning(
+                f"WoS author identifiers were not assigned in "
+                f"{st.session_state['wos_desalineados']} records with unaligned AU/AF fields."
+            )
 
         # Mostrar histogramas desde session_state
         def mostrar_histograma_top(lista_datos, titulo, xlabel, ylabel):
@@ -822,45 +925,21 @@ if not st.session_state["parte4_generada"] and not st.session_state["parte4_en_p
                             try:
                                 # ---------- AUTHORS ----------
                                 try:
-                                    df_authors_table = pd.read_excel(tmp_path, sheet_name="Authors")
+                                    df_authors_table = pd.read_excel(
+                                        tmp_path, sheet_name="Authors",
+                                        dtype={"Author(s) ID": str}, keep_default_na=False
+                                    )
                                     if df_authors_table.empty:
                                         st.session_state["depuracion_mensajes"].append(("warning", "❌ Authors debugging could not be applied because the sheet is empty", "Authors"))
-                                    elif df_authors_table.loc[0, 'New Author'] == "0-change-0":
-                                        st.session_state["depuracion_mensajes"].append(("warning", "❌ Authors debugging could not be applied because the conversion table in 'Authors' is not filled in", "Authors"))
                                     else:
-                                        reemplazos_authors = 0
-
-                                        for _, fila in df_authors_table.iterrows():
-
-                                            new_author = str(fila.get("New Author", "")).strip()
-                                            if new_author == "0-change-0" or new_author == "":
-                                                continue
-                                        
-                                            author = str(fila.get("Authors", "")).strip()
-                                            full = str(fila.get("Author full names", "")).strip()
-                                        
-                                            # Buscar coincidencia EXACTA por Authors + Author full names
-                                            matches = autores[
-                                                (autores["Authors"].astype(str).str.strip() == author) &
-                                                (autores["Author full names"].astype(str).str.strip() == full)
-                                            ]
-                                        
-                                            for _, match in matches.iterrows():
-                                        
-                                                indices = [int(i) for i in str(match["Indexes"]).split(';') if str(i).strip() != ""]
-                                                posiciones = [int(p) for p in str(match["Positions"]).split(';') if str(p).strip() != ""]
-                                        
-                                                for idx, pos in zip(indices, posiciones):
-                                                    autores_actuales = [a.strip() for a in str(df_final.at[idx, "Authors"]).split(";")]
-                                        
-                                                    if pos < len(autores_actuales):
-                                                        autores_actuales[pos] = new_author
-                                                        df_final.at[idx, "Authors"] = "; ".join(autores_actuales)
-                                                        reemplazos_authors += 1
-
-                                        
-                                        st.session_state["depuracion_mensajes"].append(("success", "✅ Authors debugging completed", "Authors"))
-                                        st.session_state["depuracion_mensajes"].append(("info", f"ℹ️ {reemplazos_authors} replacements applied in Authors", "Authors"))
+                                        df_final, reemplazos_authors = aplicar_depuracion_autores(
+                                            df_final, autores, df_authors_table
+                                        )
+                                        if reemplazos_authors:
+                                            st.session_state["depuracion_mensajes"].append(("success", "✅ Authors debugging completed", "Authors"))
+                                            st.session_state["depuracion_mensajes"].append(("info", f"ℹ️ {reemplazos_authors} replacements applied in Authors", "Authors"))
+                                        else:
+                                            st.session_state["depuracion_mensajes"].append(("warning", "❌ Authors debugging could not be applied because the conversion table in 'Authors' is not filled in", "Authors"))
                                 except Exception as e:
                                     st.session_state["depuracion_mensajes"].append(("error", f"❌ Error in Authors debugging: {str(e)}", "Authors"))
 
@@ -1127,7 +1206,7 @@ if st.session_state["parte4_generada"]:
         )
         st.success("✅ Final files have been successfully generated.")
         st.info("🔁 Use 'Reset All' to start a new process.")
-    
+
          # 📌 Enfoque más orientado a citación
         st.warning("📌 Please cite the Article that documents this Application:")
 
@@ -1143,6 +1222,7 @@ if st.session_state["parte4_generada"]:
             "🧾 Open Article",
             "https://doi.org/10.1016/j.joi.2026.101770"
         )
+
 # ----------- DESCARGABLES, REPORTING E HISTOGRAMAS - (muestra mientras parte4_generada == True) -----------
 
 with col2:
